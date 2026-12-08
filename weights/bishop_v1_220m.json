@@ -1,0 +1,16 @@
+{
+  "dim": 128,
+  "layers": 5,
+  "loops": 3,
+  "heads": 4,
+  "mlp_mult": 2.0,
+  "bias_type": "relpos_smolgen",
+  "gab_pool": 4,
+  "gab_hidden": 32,
+  "gab_templates": 16,
+  "smolgen_rank": 8,
+  "policy_dim": 32,
+  "value_dim": 8,
+  "value_bins": 32,
+  "underpromo": true
+}

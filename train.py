@@ -86,10 +86,15 @@ def _policy_and_value_loss(
     pol_p: torch.Tensor,
     value: torch.Tensor,
     value_bins: int,
+    sample_weight: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     logp = F.log_softmax(pol_logits, dim=-1)
     gathered = logp.gather(dim=-1, index=safe_idx)
-    pl = -(gathered * pol_p).sum(dim=-1).mean()
+    per_sample_pl = -(gathered * pol_p).sum(dim=-1)
+    if sample_weight is not None:
+        pl = (per_sample_pl * sample_weight).sum() / sample_weight.sum().clamp_min(1e-6)
+    else:
+        pl = per_sample_pl.mean()
     if value_bins == 1:
         vl = F.binary_cross_entropy_with_logits(val_logits.squeeze(-1), value)
     else:
@@ -109,6 +114,7 @@ def compute_losses(
     block_dtype: torch.dtype | None,
     q_weight: float = 0.0,
     deep_sup_weight: float = 0.0,
+    sharp_alpha: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     need_aux = (q_weight > 0.0 and model.cfg.q_dim > 0) or (deep_sup_weight > 0.0 and model.cfg.loops > 1)
     if need_aux:
@@ -133,7 +139,16 @@ def compute_losses(
     pol_p = F.softmax(target_logits, dim=-1)
     pol_p = torch.where(valid, pol_p, torch.zeros_like(pol_p))
 
-    pl, vl = _policy_and_value_loss(pol_logits, val_logits, safe_idx, pol_p, value, model.cfg.value_bins)
+    sample_weight = None
+    if sharp_alpha > 0.0:
+        # Upweight sharp tactical positions where PV1 >> PV2
+        has_pv2 = valid[:, 1]
+        gap = torch.where(has_pv2, (pol_wp[:, 0] - pol_wp[:, 1]).clamp(0.0, 1.0), torch.zeros_like(value))
+        sample_weight = 1.0 + sharp_alpha * gap
+
+    pl, vl = _policy_and_value_loss(
+        pol_logits, val_logits, safe_idx, pol_p, value, model.cfg.value_bins, sample_weight=sample_weight
+    )
     acc = (pol_logits.argmax(dim=-1) == safe_idx[:, 0]).float().mean()
 
     extra = torch.zeros_like(pl)
@@ -142,7 +157,9 @@ def compute_losses(
         n_inter = len(inter_heads)
         for i, (ipol, ival) in enumerate(inter_heads):
             w = deep_sup_weight * ((i + 1) / n_inter)
-            ipl, ivl = _policy_and_value_loss(ipol, ival, safe_idx, pol_p, value, model.cfg.value_bins)
+            ipl, ivl = _policy_and_value_loss(
+                ipol, ival, safe_idx, pol_p, value, model.cfg.value_bins, sample_weight=sample_weight
+            )
             extra = extra + w * (ipl + 0.5 * ivl)
 
     if q_weight > 0.0 and model.cfg.q_dim > 0 and x_normed is not None:
@@ -263,6 +280,9 @@ def main():
     ap.add_argument("--q-dim", type=int, default=0)
     ap.add_argument("--q-weight", type=float, default=0.0)
     ap.add_argument("--deep-sup-weight", type=float, default=0.0)
+    ap.add_argument("--sharp-alpha", type=float, default=0.0, help="Upweight policy loss by 1 + alpha*(wp0 - wp1)")
+    ap.add_argument("--entry-layers", type=int, default=0, help="Unique entry blocks before looped core")
+    ap.add_argument("--exit-layers", type=int, default=0, help="Unique exit blocks after looped core")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -285,6 +305,8 @@ def main():
         loop_adaln=args.loop_adaln,
         input_inject=args.input_inject,
         q_dim=args.q_dim,
+        entry_layers=args.entry_layers,
+        exit_layers=args.exit_layers,
     )
     raw_model = Bishop(cfg).to(device)
     n_params = count_params(raw_model)
@@ -377,6 +399,7 @@ def main():
             block_dtype,
             q_weight=args.q_weight,
             deep_sup_weight=args.deep_sup_weight,
+            sharp_alpha=args.sharp_alpha,
         )
         loss = pl + args.value_weight * vl + extra
         loss.backward()

@@ -49,10 +49,12 @@ class Config:
     value_dim: int = 8
     value_bins: int = 1  # 1 = scalar BCE, >1 = HL-Gauss categorical
     underpromo: bool = True
-    # Bishop v2 upgrades (default False for full v1 checkpoint compatibility)
+    # Bishop v2 upgrades (default False/0 for full v1 checkpoint compatibility)
     loop_adaln: bool = False    # per-loop FiLM scale/shift on norm1 & norm2 in every block
     input_inject: bool = False  # gated re-injection of initial board embedding x0 at each loop
     q_dim: int = 0              # >0 adds auxiliary bilinear action-value (Q) head for multi-PV training
+    entry_layers: int = 0       # unique entry blocks run once before the looped core
+    exit_layers: int = 0        # unique exit blocks run once after the looped core
 
 
 class RMSNorm(nn.Module):
@@ -325,14 +327,26 @@ class Bishop(nn.Module):
             for b in self.blocks:
                 x = b(x, self.templates, self.relpos_idx, 0)
             return x, intermediates
+
+        n_entry = self.cfg.entry_layers
+        n_exit = self.cfg.exit_layers
+        core_end = self.cfg.layers - n_exit
+        assert core_end > n_entry, "core must have at least 1 block"
+
+        for b in self.blocks[:n_entry]:
+            x = b(x, self.templates, self.relpos_idx, 0)
+
         for loop_i in range(self.cfg.loops):
             if loop_i > 0 and self.inject_gate is not None:
                 x = x + self.inject_gate[loop_i - 1].to(x.dtype) * x0.to(x.dtype)
             x = x + self.loop_emb[loop_i].to(x.dtype)
-            for b in self.blocks:
+            for b in self.blocks[n_entry:core_end]:
                 x = b(x, self.templates, self.relpos_idx, loop_i)
             if collect_intermediates and loop_i < self.cfg.loops - 1:
                 intermediates.append(x)
+
+        for b in self.blocks[core_end:]:
+            x = b(x, self.templates, self.relpos_idx, self.cfg.loops - 1)
         return x, intermediates
 
 
