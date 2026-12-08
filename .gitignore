@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+data/
+checkpoints/
+weights/pawn-1m.*
+*.npz
+*.npy
+*.bin
+.DS_Store
