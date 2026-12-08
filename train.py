@@ -79,6 +79,25 @@ def hl_gauss_target(value: torch.Tensor, num_bins: int, sigma_ratio: float = 0.7
     return probs / probs.sum(dim=-1, keepdim=True)
 
 
+def _policy_and_value_loss(
+    pol_logits: torch.Tensor,
+    val_logits: torch.Tensor,
+    safe_idx: torch.Tensor,
+    pol_p: torch.Tensor,
+    value: torch.Tensor,
+    value_bins: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    logp = F.log_softmax(pol_logits, dim=-1)
+    gathered = logp.gather(dim=-1, index=safe_idx)
+    pl = -(gathered * pol_p).sum(dim=-1).mean()
+    if value_bins == 1:
+        vl = F.binary_cross_entropy_with_logits(val_logits.squeeze(-1), value)
+    else:
+        target_dist = hl_gauss_target(value, value_bins)
+        vl = -(target_dist * F.log_softmax(val_logits, dim=-1)).sum(dim=-1).mean()
+    return pl, vl
+
+
 def compute_losses(
     model: Bishop,
     boards: torch.Tensor,
@@ -88,8 +107,17 @@ def compute_losses(
     value: torch.Tensor,
     policy_tau: float,
     block_dtype: torch.dtype | None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    pol_logits, val_logits = model(boards, aux, block_dtype=block_dtype)
+    q_weight: float = 0.0,
+    deep_sup_weight: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    need_aux = (q_weight > 0.0 and model.cfg.q_dim > 0) or (deep_sup_weight > 0.0 and model.cfg.loops > 1)
+    if need_aux:
+        pol_logits, val_logits, inter_heads, x_normed = model(
+            boards, aux, block_dtype=block_dtype, return_aux=True
+        )
+    else:
+        pol_logits, val_logits = model(boards, aux, block_dtype=block_dtype)
+        inter_heads, x_normed = [], None
 
     # Mask padded PV slots and (if underpromo disabled) map any underpromo indices out
     valid = pol_idx != PAD_IDX
@@ -105,18 +133,29 @@ def compute_losses(
     pol_p = F.softmax(target_logits, dim=-1)
     pol_p = torch.where(valid, pol_p, torch.zeros_like(pol_p))
 
-    logp = F.log_softmax(pol_logits, dim=-1)
-    gathered = logp.gather(dim=-1, index=safe_idx)
-    pl = -(gathered * pol_p).sum(dim=-1).mean()
-
-    if model.cfg.value_bins == 1:
-        vl = F.binary_cross_entropy_with_logits(val_logits.squeeze(-1), value)
-    else:
-        target_dist = hl_gauss_target(value, model.cfg.value_bins)
-        vl = -(target_dist * F.log_softmax(val_logits, dim=-1)).sum(dim=-1).mean()
-
+    pl, vl = _policy_and_value_loss(pol_logits, val_logits, safe_idx, pol_p, value, model.cfg.value_bins)
     acc = (pol_logits.argmax(dim=-1) == safe_idx[:, 0]).float().mean()
-    return pl, vl, acc
+
+    extra = torch.zeros_like(pl)
+    if deep_sup_weight > 0.0 and inter_heads:
+        # Linearly increasing weight across intermediate loops (e.g. loop1 < loop2)
+        n_inter = len(inter_heads)
+        for i, (ipol, ival) in enumerate(inter_heads):
+            w = deep_sup_weight * ((i + 1) / n_inter)
+            ipl, ivl = _policy_and_value_loss(ipol, ival, safe_idx, pol_p, value, model.cfg.value_bins)
+            extra = extra + w * (ipl + 0.5 * ivl)
+
+    if q_weight > 0.0 and model.cfg.q_dim > 0 and x_normed is not None:
+        # Multi-PV action-value BCE over all valid base-move PVs (0..4095)
+        q_valid = valid & (pol_idx < N_BASE_MOVES)
+        q_idx = pol_idx.clamp(0, N_BASE_MOVES - 1)
+        q_logits = model.q_logits_for_moves(x_normed, q_idx)
+        q_targets = torch.where(q_valid, pol_wp, torch.zeros_like(pol_wp)).clamp(0.0, 1.0)
+        q_bce = F.binary_cross_entropy_with_logits(q_logits, q_targets, reduction="none")
+        q_loss = (q_bce * q_valid.float()).sum() / q_valid.float().sum().clamp_min(1.0)
+        extra = extra + q_weight * q_loss
+
+    return pl, vl, acc, extra
 
 
 def lr_mult(step: int, total_steps: int, warmup: int, decay_frac: float) -> float:
@@ -219,6 +258,11 @@ def main():
     ap.add_argument("--policy-dim", type=int, default=32)
     ap.add_argument("--value-bins", type=int, default=1)
     ap.add_argument("--no-underpromo", action="store_true")
+    ap.add_argument("--loop-adaln", action="store_true")
+    ap.add_argument("--input-inject", action="store_true")
+    ap.add_argument("--q-dim", type=int, default=0)
+    ap.add_argument("--q-weight", type=float, default=0.0)
+    ap.add_argument("--deep-sup-weight", type=float, default=0.0)
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -238,6 +282,9 @@ def main():
         policy_dim=args.policy_dim,
         value_bins=args.value_bins,
         underpromo=not args.no_underpromo,
+        loop_adaln=args.loop_adaln,
+        input_inject=args.input_inject,
+        q_dim=args.q_dim,
     )
     raw_model = Bishop(cfg).to(device)
     n_params = count_params(raw_model)
@@ -282,7 +329,7 @@ def main():
         for i in range(0, val_n, 1024):
             idx = np.arange(i, min(i + 1024, val_n))
             b, a, pi, pw, v = [t.to(device) for t in val_ds.get_batch_from_shard(0, idx)]
-            pl, vl, acc = compute_losses(eval_model, b, a, pi, pw, v, args.policy_tau, block_dtype)
+            pl, vl, acc, _ = compute_losses(eval_model, b, a, pi, pw, v, args.policy_tau, block_dtype)
             k = len(idx)
             tot += np.array([pl.item(), vl.item(), acc.item()]) * k
             n += k
@@ -319,8 +366,19 @@ def main():
 
         opt_muon.zero_grad(set_to_none=True)
         opt_adam.zero_grad(set_to_none=True)
-        pl, vl, acc = compute_losses(model, b, a, pi, pw, v, args.policy_tau, block_dtype)
-        loss = pl + args.value_weight * vl
+        pl, vl, acc, extra = compute_losses(
+            model,
+            b,
+            a,
+            pi,
+            pw,
+            v,
+            args.policy_tau,
+            block_dtype,
+            q_weight=args.q_weight,
+            deep_sup_weight=args.deep_sup_weight,
+        )
+        loss = pl + args.value_weight * vl + extra
         loss.backward()
         opt_muon.step()
         opt_adam.step()

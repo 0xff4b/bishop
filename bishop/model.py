@@ -49,6 +49,10 @@ class Config:
     value_dim: int = 8
     value_bins: int = 1  # 1 = scalar BCE, >1 = HL-Gauss categorical
     underpromo: bool = True
+    # Bishop v2 upgrades (default False for full v1 checkpoint compatibility)
+    loop_adaln: bool = False    # per-loop FiLM scale/shift on norm1 & norm2 in every block
+    input_inject: bool = False  # gated re-injection of initial board embedding x0 at each loop
+    q_dim: int = 0              # >0 adds auxiliary bilinear action-value (Q) head for multi-PV training
 
 
 class RMSNorm(nn.Module):
@@ -150,6 +154,11 @@ class Block(nn.Module):
         hid = int(cfg.mlp_mult * d)
         self.up = nn.Linear(d, 2 * hid, bias=False)
         self.down = nn.Linear(hid, d, bias=False)
+        if cfg.loop_adaln and cfg.loops > 1:
+            # Per-loop (scale1, shift1, scale2, shift2) initialized to 0 (identity at init)
+            self.loop_mod = nn.Parameter(torch.zeros(cfg.loops, 4, d))
+        else:
+            self.loop_mod = None
         nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.down.weight)
 
@@ -158,9 +167,13 @@ class Block(nn.Module):
         x: torch.Tensor,
         templates: nn.Linear | None,
         relpos_idx: torch.Tensor,
+        loop_i: int = 0,
     ) -> torch.Tensor:
         B, T, D = x.shape
         y = self.n1(x)
+        if self.loop_mod is not None:
+            m = self.loop_mod[loop_i].to(y.dtype)
+            y = y * (1.0 + m[0]) + m[1]
         qkv = self.qkv(y).reshape(B, T, 3, self.h, self.hd).permute(2, 0, 3, 1, 4)
         q, k, v = self.qn(qkv[0]), self.kn(qkv[1]), qkv[2]
 
@@ -175,7 +188,11 @@ class Block(nn.Module):
 
         a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias, scale=self.hd**-0.5)
         x = x + self.proj(a.transpose(1, 2).reshape(B, T, D))
-        g, u = self.up(self.n2(x)).chunk(2, dim=-1)
+        z = self.n2(x)
+        if self.loop_mod is not None:
+            m = self.loop_mod[loop_i].to(z.dtype)
+            z = z * (1.0 + m[2]) + m[3]
+        g, u = self.up(z).chunk(2, dim=-1)
         return x + self.down(F.silu(g) * u)
 
 
@@ -193,8 +210,14 @@ class Bishop(nn.Module):
 
         if cfg.loops > 1:
             self.loop_emb = nn.Parameter(torch.zeros(cfg.loops, 1, 1, d))
+            self.inject_gate = (
+                nn.Parameter(torch.full((cfg.loops - 1, 1, 1, d), 0.1))
+                if cfg.input_inject
+                else None
+            )
         else:
             self.loop_emb = None
+            self.inject_gate = None
 
         if cfg.bias_type in ("gab", "relpos_gab"):
             self.templates = nn.Linear(cfg.gab_templates, 64 * 64)
@@ -223,6 +246,13 @@ class Bishop(nn.Module):
         self.v2 = nn.Linear(64 * cfg.value_dim, 64)
         self.v3 = nn.Linear(64, cfg.value_bins)
 
+        if cfg.q_dim > 0:
+            self.qq = nn.Linear(d, cfg.q_dim)
+            self.qk = nn.Linear(d, cfg.q_dim)
+        else:
+            self.qq = None
+            self.qk = None
+
         if cfg.value_bins > 1:
             centers = torch.linspace(0.5 / cfg.value_bins, 1.0 - 0.5 / cfg.value_bins, cfg.value_bins)
             self.register_buffer("bin_centers", centers, persistent=False)
@@ -234,50 +264,76 @@ class Bishop(nn.Module):
         probs = F.softmax(val_logits.float(), dim=-1)
         return (probs * self.bin_centers).sum(dim=-1)
 
-    def forward(
-        self,
-        boards: torch.Tensor,
-        aux: torch.Tensor,
-        block_dtype: torch.dtype | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns (policy_logits [B, 4096|4162] fp32, value_logits [B, value_bins] fp32)."""
-        x = self.piece(boards) + self.square
-        x = x + (self.castle(aux[:, 0]) + self.ep(aux[:, 1])).unsqueeze(1)
-
-        if block_dtype is not None and block_dtype != x.dtype:
-            with torch.amp.autocast(device_type=x.device.type, dtype=block_dtype):
-                x = self._run_blocks(x)
-        else:
-            x = self._run_blocks(x)
-
-        # Force float32 for heads
+    def _heads(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = self.norm(x.float())
         pol = (self.pq(x) @ self.pk(x).transpose(1, 2)) * (self.cfg.policy_dim**-0.5)
         B = x.shape[0]
         pol = pol.reshape(B, -1)
 
         if self.cfg.underpromo:
-            # Base queen-promo logit + delta for each (n, b, r) underpromotion
-            base_promo = pol[:, self.promo_f_idx * 64 + self.promo_t_idx].unsqueeze(-1)  # (B, 22, 1)
-            pf = self.promo_from(x[:, self.promo_f_idx])  # (B, 22, 3)
-            pt = self.promo_to(x[:, self.promo_t_idx])    # (B, 22, 3)
-            under = (base_promo + pf + pt).reshape(B, -1)  # (B, 66)
+            base_promo = pol[:, self.promo_f_idx * 64 + self.promo_t_idx].unsqueeze(-1)
+            pf = self.promo_from(x[:, self.promo_f_idx])
+            pt = self.promo_to(x[:, self.promo_t_idx])
+            under = (base_promo + pf + pt).reshape(B, -1)
             pol = torch.cat([pol, under], dim=-1)
 
         v = F.gelu(self.v2(F.gelu(self.v1(x)).reshape(B, -1)))
         val_logits = self.v3(v)
         return pol, val_logits
 
-    def _run_blocks(self, x: torch.Tensor) -> torch.Tensor:
+    def q_logits_for_moves(self, x_normed: torch.Tensor, move_idx: torch.Tensor) -> torch.Tensor:
+        """Compute action-value logits for specific move indices (B, K) using the Q head."""
+        # Map underpromotions (>=4096) to their (rank7, rank8) square pair for Q lookup
+        from_sq = (move_idx // 64).clamp(0, 63)
+        to_sq = (move_idx % 64).clamp(0, 63)
+        qq = self.qq(x_normed)  # (B, 64, q_dim)
+        qk = self.qk(x_normed)  # (B, 64, q_dim)
+        B = x_normed.size(0)
+        b_idx = torch.arange(B, device=x_normed.device).unsqueeze(1)
+        q_from = qq[b_idx, from_sq]  # (B, K, q_dim)
+        q_to = qk[b_idx, to_sq]      # (B, K, q_dim)
+        return (q_from * q_to).sum(dim=-1) * (self.cfg.q_dim**-0.5)
+
+    def forward(
+        self,
+        boards: torch.Tensor,
+        aux: torch.Tensor,
+        block_dtype: torch.dtype | None = None,
+        return_aux: bool = False,
+    ):
+        """Returns (policy_logits, value_logits), or with return_aux=True also intermediate
+        loop outputs and normalized final hidden state for Q-head / deep supervision."""
+        x0 = self.piece(boards) + self.square
+        x0 = x0 + (self.castle(aux[:, 0]) + self.ep(aux[:, 1])).unsqueeze(1)
+
+        if block_dtype is not None and block_dtype != x0.dtype:
+            with torch.amp.autocast(device_type=x0.device.type, dtype=block_dtype):
+                x, intermediates = self._run_blocks(x0, collect_intermediates=return_aux)
+        else:
+            x, intermediates = self._run_blocks(x0, collect_intermediates=return_aux)
+
+        pol, val_logits = self._heads(x)
+        if not return_aux:
+            return pol, val_logits
+        inter_heads = [self._heads(h) for h in intermediates]
+        return pol, val_logits, inter_heads, self.norm(x.float())
+
+    def _run_blocks(self, x0: torch.Tensor, collect_intermediates: bool = False):
+        x = x0
+        intermediates: list[torch.Tensor] = []
         if self.cfg.loops == 1:
             for b in self.blocks:
-                x = b(x, self.templates, self.relpos_idx)
-            return x
+                x = b(x, self.templates, self.relpos_idx, 0)
+            return x, intermediates
         for loop_i in range(self.cfg.loops):
+            if loop_i > 0 and self.inject_gate is not None:
+                x = x + self.inject_gate[loop_i - 1].to(x.dtype) * x0.to(x.dtype)
             x = x + self.loop_emb[loop_i].to(x.dtype)
             for b in self.blocks:
-                x = b(x, self.templates, self.relpos_idx)
-        return x
+                x = b(x, self.templates, self.relpos_idx, loop_i)
+            if collect_intermediates and loop_i < self.cfg.loops - 1:
+                intermediates.append(x)
+        return x, intermediates
 
 
 def count_params(model: nn.Module) -> int:
