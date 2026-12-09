@@ -9,11 +9,11 @@ Example (full RunPod run, 180M+ train, depth-filtered):
       | zstd -dc | uv run prep.py --max 180000000 --min-depth 18
 
 Each shard is a directory `shard_XXX/` (or `val/`) containing flat `.npy` arrays:
-  - `boards.npy`:  (N, 64) uint8   — canonicalized piece IDs 0..12
-  - `aux.npy`:     (N, 2)  uint8   — (castle 0..15, ep 0..8)
-  - `pol_idx.npy`: (N, 5)  uint16  — top-5 move indices (0..4161, 65535 = pad)
-  - `pol_wp.npy`:  (N, 5)  float16 — raw side-to-move win prob for each PV (NaN = pad)
-  - `value.npy`:   (N,)    float16 — best PV side-to-move win probability
+  - `boards.npy`:  (N, 64) uint8   : canonicalized piece IDs 0..12
+  - `aux.npy`:     (N, 2)  uint8   : (castle 0..15, ep 0..8)
+  - `pol_idx.npy`: (N, 5)  uint16  : top-5 move indices (0..4161, 65535 = pad)
+  - `pol_wp.npy`:  (N, 5)  float16 : raw side-to-move win prob for each PV (NaN = pad)
+  - `value.npy`:   (N,)    float16 : best PV side-to-move win probability
 
 Storing raw `pol_wp` instead of pre-baked softmax probabilities lets us experiment
 with policy temperature (`tau`), Q-value auxiliary losses, and tactical weighting

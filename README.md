@@ -2,11 +2,11 @@
 
 A **0.99M-parameter** (~2 MB) searchless chess transformer built to beat [`d3xvn/pawn`](https://github.com/d3xvn/pawn) under the exact same **<1M parameter** and **180M-position** training budget.
 
-One forward pass per move — no tree search, no lookahead, no distillation, and no hardcoded chess rules inside the network. It solves **77.69%** of DeepMind's 10,000-puzzle benchmark (vs. Pawn's **74.61%**) and beats `pawn-1m` by **+86.9 Elo** across a 400-game color-swapped match.
+One forward pass per move: no tree search, no lookahead, no distillation, and no hardcoded chess rules inside the network. It solves **77.69%** of DeepMind's 10,000-puzzle benchmark (vs. Pawn's **74.61%**) and beats `pawn-1m` by **+86.9 Elo** across a 400-game color-swapped match.
 
 ![Bishop checkmating Pawn in 24 moves](assets/bishop-vs-pawn.gif)
 
-*Bishop (White) sacrificing a bishop on `h5` (`17. Bxh5 gxh5 18. Qxh5`) and delivering a rook-lift checkmate (`24. Rh3#`) against `d3xvn/pawn` — pure neural inference, zero search.*
+*Bishop (White) sacrificing a bishop on `h5` (`17. Bxh5 gxh5 18. Qxh5`) and delivering a rook-lift checkmate (`24. Rh3#`) against `d3xvn/pawn` (pure neural inference, zero search).*
 
 ---
 
@@ -17,7 +17,7 @@ Strict apples-to-apples comparison: `<1M` parameters, `180M` training positions 
 | Metric | [`d3xvn/pawn`](https://github.com/d3xvn/pawn) (`pawn-1m`) | **Bishop (`bishop_v2_180m`)** | Delta |
 |---|---:|---:|---:|
 | **Parameters** | 942,057 | **986,675** | +44K (`<1M`) |
-| **Weights size (`.safetensors`)** | 2.0 MB | **2.1 MB** | — |
+| **Weights size (`.safetensors`)** | 2.0 MB | **2.1 MB** | - |
 | **Training positions** | 180M | **180M** | 0 |
 | **DeepMind 10,000 puzzles (exact sequence)** | 74.61% | **77.69%** | **+3.08%** |
 | **Held-out Stockfish best-move accuracy** | 53.9% | **54.87%** | **+0.97%** |
@@ -41,7 +41,7 @@ Strict apples-to-apples comparison: `<1M` parameters, `180M` training positions 
 
 - **Overall**: `+207 =84 -109` (**62.25%**, **+86.9 Elo**)
 - **Bishop as White**: `+120 =46 -34` (**71.5%**)
-- **Bishop as Black**: `+87 =38 -75` (**53.0%** — winning score even with Black)
+- **Bishop as Black**: `+87 =38 -75` (**53.0%**, a winning score even with Black)
 
 ---
 
@@ -61,7 +61,7 @@ Every architectural decision was validated on the exact same 10M-position split 
 
 | Config | Params | Val Policy | Val Acc | DeepMind 10k Puzzles | Delta vs Pawn |
 |---|---:|---:|---:|---:|---:|
-| Pawn baseline (`96×8`, 4h, GAB, scalar BCE, 4096) | 942K | 1.6241 | 49.94% | 64.24% | — |
+| Pawn baseline (`96×8`, 4h, GAB, scalar BCE, 4096) | 942K | 1.6241 | 49.94% | 64.24% | - |
 | `+ 2D RelPos + HL-Gauss(32) + Underpromo(4162)` | 952K | 1.6225 | 50.14% | 64.52% | +0.28% |
 | Looped 2× (`112×6×2 = 12L`, RelPos+GAB) | 947K | 1.6198 | 50.16% | 64.53% | +0.29% |
 | Looped 3× (`112×6×3 = 18L`, RelPos+GAB) | 948K | 1.5994 | 50.73% | 65.96% | +1.72% |
